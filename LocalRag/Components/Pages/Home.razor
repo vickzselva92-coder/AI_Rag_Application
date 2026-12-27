@@ -61,7 +61,52 @@
                     {
                         <p class="muted">Searched as: @message.SearchedAs</p>
                     }
-                    <p class="answer">@(message.Answer.Length > 0 ? message.Answer : message.Done ? "(no answer)" : "Thinking...")</p>
+                    @{
+                        var parts = Citations.Split(message.Answer, message.Sources.Count);
+                        var cited = parts.Where(p => p.Number is not null).Select(p => p.Number!.Value).Distinct().Order().ToList();
+                    }
+                    <p class="answer">
+                        @if (message.Answer.Length == 0)
+                        {
+                            @(message.Done ? "(no answer)" : "Thinking...")
+                        }
+                        @foreach (var part in parts)
+                        {
+                            if (part.Number is int number)
+                            {
+                                <button type="button" class="cite" title="Show this passage" @onclick="() => message.Shown = number">@part.Text</button>
+                            }
+                            else
+                            {
+                                @part.Text
+                            }
+                        }
+                    </p>
+                    @if (cited.Count > 0)
+                    {
+                        <ul class="citations">
+                            @foreach (var number in cited)
+                            {
+                                var chunk = message.Sources[number - 1].Chunk;
+                                <li>
+                                    <button type="button" class="cite" @onclick="() => message.Shown = number">[@number] @chunk.FileName, page @chunk.Page</button>
+                                </li>
+                            }
+                        </ul>
+                    }
+                    else if (message.Done && message.Sources.Count > 0)
+                    {
+                        <p class="muted">This answer cites no source. Check it against the passages below.</p>
+                    }
+                    @if (message.Shown is int shown && shown <= message.Sources.Count)
+                    {
+                        var chunk = message.Sources[shown - 1].Chunk;
+                        <blockquote>
+                            <strong>[@shown] @chunk.FileName, page @chunk.Page</strong>
+                            <button type="button" class="cite" @onclick="() => message.Shown = null">Close</button>
+                            <p>@chunk.Text</p>
+                        </blockquote>
+                    }
                     @if (message.Sources.Count > 0)
                     {
                         <details>
@@ -230,5 +275,6 @@
         public string Answer { get; set; } = "";
         public List<SearchResult> Sources { get; set; } = [];
         public bool Done { get; set; }
+        public int? Shown { get; set; }
     }
 }
