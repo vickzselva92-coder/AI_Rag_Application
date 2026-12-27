@@ -1,0 +1,1 @@
+{"version":"0.0.1","configurations":[{"name":"LocalRag","runtimeExecutable":"dotnet","runtimeArgs":["run","--project","LocalRag","--launch-profile","http"],"port":5135}]}

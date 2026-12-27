@@ -1,0 +1,234 @@
+@page "/"
+@rendermode @(new InteractiveServerRenderMode(prerender: false))
+@implements IDisposable
+@inject RagService Rag
+@inject OllamaClient Ollama
+@inject VectorStore Store
+@inject ILogger<Home> Logger
+
+<PageTitle>Ask your documents</PageTitle>
+
+<div class="app">
+    <aside>
+        <h1>Ask your documents</h1>
+
+        <label class="upload">
+            <span>Add PDFs</span>
+            <InputFile OnChange="UploadAsync" accept=".pdf" multiple disabled="@_busy" />
+        </label>
+
+        @if (_status is not null)
+        {
+            <p class="status" role="status">@_status</p>
+        }
+
+        <h2>Documents</h2>
+        @if (_documents.Count == 0)
+        {
+            <p class="muted">None yet.</p>
+        }
+        <ul>
+            @foreach (var doc in _documents)
+            {
+                <li @key="doc.FileName">
+                    <span title="@doc.Chunks chunks">@doc.FileName</span>
+                    <button @onclick="() => Remove(doc.FileName)" disabled="@_busy"
+                            aria-label="Remove @doc.FileName">Remove</button>
+                </li>
+            }
+        </ul>
+    </aside>
+
+    <main>
+        @if (_problem is not null)
+        {
+            <div class="problem" role="alert">
+                <span>@_problem</span>
+                <button @onclick="CheckSetupAsync">Check again</button>
+            </div>
+        }
+
+        <div class="messages">
+            @if (_messages.Count == 0)
+            {
+                <p class="muted">Add a PDF, then ask a question about it. Each question is answered on its own.</p>
+            }
+            @foreach (var message in _messages)
+            {
+                <section>
+                    <p class="question">@message.Question</p>
+                    @if (message.SearchedAs is not null)
+                    {
+                        <p class="muted">Searched as: @message.SearchedAs</p>
+                    }
+                    <p class="answer">@(message.Answer.Length > 0 ? message.Answer : message.Done ? "(no answer)" : "Thinking...")</p>
+                    @if (message.Sources.Count > 0)
+                    {
+                        <details>
+                            <summary>Passages searched (@message.Sources.Count)</summary>
+                            @foreach (var (source, i) in message.Sources.Select((s, i) => (s, i)))
+                            {
+                                <blockquote>
+                                    <strong>[@(i + 1)] @source.Chunk.FileName, page @source.Chunk.Page</strong>
+                                    <p>@source.Chunk.Text</p>
+                                </blockquote>
+                            }
+                        </details>
+                    }
+                </section>
+            }
+        </div>
+
+        <form @onsubmit="AskAsync">
+            <input @bind="_question" @bind:event="oninput" aria-label="Your question"
+                   placeholder="Ask a question about your documents" />
+            <button type="submit" disabled="@(_busy || _documents.Count == 0 || string.IsNullOrWhiteSpace(_question))">Ask</button>
+        </form>
+    </main>
+</div>
+
+@code {
+    private const long MaxFileSize = 50 * 1024 * 1024;
+
+    private readonly List<ChatEntry> _messages = [];
+    private readonly CancellationTokenSource _closed = new();
+    private List<(string FileName, int Chunks)> _documents = [];
+    private string _question = "";
+    private string? _status;
+    private string? _problem;
+    private bool _busy;
+
+    protected override Task OnInitializedAsync() => CheckSetupAsync();
+
+    private async Task CheckSetupAsync()
+    {
+        var databaseProblem = await Store.GetProblemAsync();
+        if (databaseProblem is null) await LoadDocumentsAsync();
+        _problem = databaseProblem ?? await Ollama.GetProblemAsync();
+    }
+
+    private async Task LoadDocumentsAsync()
+    {
+        try
+        {
+            _documents = await Store.GetDocumentsAsync();
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Could not list the documents");
+            _problem = $"Could not read the database: {ex.Message}";
+        }
+    }
+
+    private async Task UploadAsync(InputFileChangeEventArgs e)
+    {
+        _busy = true;
+        var results = new List<string>();
+        try
+        {
+            foreach (var file in e.GetMultipleFiles(20))
+            {
+                try
+                {
+                    _status = $"{file.Name}: reading";
+                    using var memory = new MemoryStream();
+                    await using (var stream = file.OpenReadStream(MaxFileSize))
+                        await stream.CopyToAsync(memory);
+
+                    var count = await Rag.AddPdfAsync(file.Name, memory.ToArray(), text =>
+                    {
+                        _status = text;
+                        InvokeAsync(StateHasChanged);
+                    });
+                    results.Add($"{file.Name}: added ({count} chunks).");
+                }
+                catch (Exception ex)
+                {
+                    Logger.LogError(ex, "Could not add {File}", file.Name);
+                    results.Add($"{file.Name}: failed. {ex.Message}");
+                }
+            }
+        }
+        catch (InvalidOperationException)
+        {
+            results.Add("Please add at most 20 files at a time.");
+        }
+        finally
+        {
+            _status = string.Join("\n", results);
+            await LoadDocumentsAsync();
+            _busy = false;
+        }
+    }
+
+    private async Task Remove(string fileName)
+    {
+        _busy = true;
+        try
+        {
+            await Store.RemoveAsync(fileName);
+            _status = $"{fileName}: removed.";
+            await LoadDocumentsAsync();
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Could not remove {File}", fileName);
+            _status = $"{fileName}: not removed. {ex.Message}";
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
+    private async Task AskAsync()
+    {
+        if (_busy || string.IsNullOrWhiteSpace(_question)) return;
+
+        var entry = new ChatEntry { Question = _question.Trim() };
+        _messages.Add(entry);
+        _question = "";
+        _busy = true;
+        try
+        {
+            var question = await Rag.FixTyposAsync(entry.Question, _closed.Token);
+            if (question != entry.Question) entry.SearchedAs = question;
+            entry.Sources = await Rag.SearchAsync(question);
+            StateHasChanged();
+            await foreach (var text in Rag.AnswerAsync(question, entry.Sources, _closed.Token))
+            {
+                entry.Answer += text;
+                StateHasChanged();
+            }
+        }
+        catch (OperationCanceledException) when (_closed.IsCancellationRequested)
+        {
+            // The page was closed while the answer was being written.
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Could not answer the question");
+            entry.Answer += $"\nSomething went wrong: {ex.Message}";
+            if (!_closed.IsCancellationRequested) await CheckSetupAsync();
+        }
+        finally
+        {
+            entry.Done = true;
+            _busy = false;
+        }
+    }
+
+    public void Dispose()
+    {
+        _closed.Cancel();
+    }
+
+    private class ChatEntry
+    {
+        public required string Question { get; init; }
+        public string? SearchedAs { get; set; }
+        public string Answer { get; set; } = "";
+        public List<SearchResult> Sources { get; set; } = [];
+        public bool Done { get; set; }
+    }
+}
